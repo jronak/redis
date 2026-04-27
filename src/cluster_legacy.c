@@ -120,6 +120,8 @@ static inline int defaultClientPort(void) {
 
 #define RCVBUF_INIT_LEN 1024
 #define RCVBUF_MAX_PREALLOC (1<<20) /* 1MB */
+#define CLUSTER_OUTBOUND_RECONNECT_BACKOFF_BASE 500
+#define CLUSTER_OUTBOUND_RECONNECT_BACKOFF_MAX 5000
 
 /* Cluster nodes hash table, mapping nodes addresses 1.2.3.4:6379 to
  * clusterNode structures. */
@@ -1165,6 +1167,73 @@ static void clusterMsgSendBlockDecrRefCount(void *node) {
     }
 }
 
+static void clusterNodeResetOutboundReconnectBackoff(clusterNode *node) {
+    node->outbound_reconnect_delay = 0;
+    node->outbound_reconnect_time = 0;
+}
+
+static int clusterNodeUsesOutboundReconnectBackoff(clusterNode *node) {
+    /* Keep CLUSTER MEET / handshake retries on the existing cadence so this
+     * backoff only affects reconnect churn for known peers. */
+    return !nodeInHandshake(node);
+}
+
+static mstime_t clusterNodeOutboundReconnectMaxDelay(void) {
+    mstime_t max_delay = CLUSTER_OUTBOUND_RECONNECT_BACKOFF_MAX;
+
+    /* Keep reconnect attempts inside the failure detection budget. The default
+     * cluster-node-timeout is 15 seconds, so this preserves the 5 second cap for
+     * normal deployments while avoiding stale PFAIL state with lower timeouts. */
+    if (server.cluster_node_timeout <= 0) return 0;
+    if (server.cluster_node_timeout / 3 < max_delay) {
+        max_delay = server.cluster_node_timeout / 3;
+    }
+    return max_delay;
+}
+
+static void clusterNodeAdvanceOutboundReconnectBackoff(clusterNode *node, mstime_t now) {
+    mstime_t delay = node->outbound_reconnect_delay;
+    mstime_t max_delay;
+
+    if (!clusterNodeUsesOutboundReconnectBackoff(node)) return;
+
+    max_delay = clusterNodeOutboundReconnectMaxDelay();
+    if (max_delay <= 0) {
+        clusterNodeResetOutboundReconnectBackoff(node);
+        return;
+    }
+
+    if (delay < CLUSTER_OUTBOUND_RECONNECT_BACKOFF_BASE) {
+        delay = CLUSTER_OUTBOUND_RECONNECT_BACKOFF_BASE;
+    } else {
+        delay *= 2;
+    }
+    if (delay > max_delay) delay = max_delay;
+
+    node->outbound_reconnect_delay = delay;
+    node->outbound_reconnect_time = now + delay;
+}
+
+static int clusterNodeCanRetryOutboundReconnect(clusterNode *node, mstime_t now) {
+    mstime_t max_delay;
+
+    if (!clusterNodeUsesOutboundReconnectBackoff(node) ||
+        node->outbound_reconnect_time == 0 ||
+        now >= node->outbound_reconnect_time)
+    {
+        return 1;
+    }
+
+    max_delay = clusterNodeOutboundReconnectMaxDelay();
+    if (max_delay <= 0) return 1;
+    if (node->outbound_reconnect_delay > max_delay) {
+        mstime_t retry_time = node->outbound_reconnect_time -
+                              node->outbound_reconnect_delay + max_delay;
+        return now >= retry_time;
+    }
+    return 0;
+}
+
 clusterLink *createClusterLink(clusterNode *node) {
     clusterLink *link = zmalloc(sizeof(*link));
     link->ctime = mstime();
@@ -1349,6 +1418,8 @@ clusterNode *createClusterNode(char *nodename, int flags) {
     node->last_in_ping_gossip = 0;
     node->ping_sent = node->pong_received = 0;
     node->data_received = 0;
+    node->outbound_reconnect_delay = 0;
+    node->outbound_reconnect_time = 0;
     node->fail_time = 0;
     node->link = NULL;
     node->inbound_link = NULL;
@@ -1968,6 +2039,16 @@ void clearNodeFailureIfNeeded(clusterNode *node) {
     }
 }
 
+static void clusterNodeClearFailureIfReachable(clusterNode *node) {
+    if (nodeTimedOut(node)) {
+        node->flags &= ~CLUSTER_NODE_PFAIL;
+        clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG|
+                             CLUSTER_TODO_UPDATE_STATE);
+    } else if (nodeFailed(node)) {
+        clearNodeFailureIfNeeded(node);
+    }
+}
+
 /* Return true if we already have a node in HANDSHAKE state matching the
  * specified ip address and port number. This function is used in order to
  * avoid adding a new handshake node for the same address multiple times. */
@@ -2212,6 +2293,7 @@ void clusterProcessGossipSection(clusterMsg *hdr, clusterLink *link) {
                 node->tls_port = msg_tls_port;
                 node->cport = ntohs(g->cport);
                 node->flags &= ~CLUSTER_NODE_NOADDR;
+                clusterNodeResetOutboundReconnectBackoff(node);
             }
         } else if (!node) {
             /* If it's not in NOADDR state and we don't have it, we
@@ -2304,6 +2386,7 @@ int nodeUpdateAddressIfNeeded(clusterNode *node, clusterLink *link,
     node->cport = cport;
     if (node->link) freeClusterLink(node->link);
     node->flags &= ~CLUSTER_NODE_NOADDR;
+    clusterNodeResetOutboundReconnectBackoff(node);
     serverLog(LL_NOTICE,"Address updated for node %.40s (%s), now %s:%d",
         node->name, node->human_nodename, node->ip, getNodeDefaultClientPort(node)); 
 
@@ -2876,7 +2959,13 @@ int clusterProcessPacket(clusterLink *link) {
      * use this in order to avoid detecting a timeout from a node that
      * is just sending a lot of data in the cluster bus, for instance
      * because of Pub/Sub. */
-    if (sender) sender->data_received = now;
+    if (sender) {
+        sender->data_received = now;
+        if (link->inbound && !nodeInHandshake(sender)) {
+            clusterNodeResetOutboundReconnectBackoff(sender);
+            clusterNodeClearFailureIfReachable(sender);
+        }
+    }
 
     if (sender && !nodeInHandshake(sender)) {
         /* Update our currentEpoch if we see a newer epoch in the cluster. */
@@ -2993,6 +3082,9 @@ int clusterProcessPacket(clusterLink *link) {
                         clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG|
                                              CLUSTER_TODO_UPDATE_STATE);
                     }
+                    /* A successful handshake still proves the known node is reachable
+                     * even if it did not advertise a new address. */
+                    clusterNodeResetOutboundReconnectBackoff(sender);
                     /* Free this node as we already have it. This will
                      * cause the link to be freed as well. */
                     clusterDelNode(link->node);
@@ -3054,19 +3146,11 @@ int clusterProcessPacket(clusterLink *link) {
             link->node->pong_received = now;
             link->node->ping_sent = 0;
 
-            /* The PFAIL condition can be reversed without external
-             * help if it is momentary (that is, if it does not
-             * turn into a FAIL state).
-             *
-             * The FAIL condition is also reversible under specific
-             * conditions detected by clearNodeFailureIfNeeded(). */
-            if (nodeTimedOut(link->node)) {
-                link->node->flags &= ~CLUSTER_NODE_PFAIL;
-                clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG|
-                                     CLUSTER_TODO_UPDATE_STATE);
-            } else if (nodeFailed(link->node)) {
-                clearNodeFailureIfNeeded(link->node);
-            }
+            clusterNodeClearFailureIfReachable(link->node);
+        }
+
+        if (!link->inbound && link->node) {
+            clusterNodeResetOutboundReconnectBackoff(link->node);
         }
 
         /* Check for role switch: slave -> master or master -> slave. */
@@ -3363,6 +3447,13 @@ int clusterProcessPacket(clusterLink *link) {
    Instead if the node is a temporary node used to accept a query, we
    completely free the node on error. */
 void handleLinkIOError(clusterLink *link) {
+    if (!link->inbound && link->node) {
+        mstime_t now = mstime();
+        /* If there is no active ping, a failed outbound link would otherwise
+         * leave failure detection idle until a later reconnect attempt. */
+        if (link->node->ping_sent == 0) link->node->ping_sent = now;
+        clusterNodeAdvanceOutboundReconnectBackoff(link->node, now);
+    }
     freeClusterLink(link);
 }
 
@@ -3417,9 +3508,14 @@ void clusterLinkConnectHandler(connection *conn) {
 
     /* Check if connection succeeded */
     if (connGetState(conn) != CONN_STATE_CONNECTED) {
+        mstime_t now = mstime();
         serverLog(LL_VERBOSE, "Connection with Node %.40s at %s:%d failed: %s",
                 node->name, node->ip, node->cport,
                 connGetLastError(conn));
+        /* Mirror the synchronous connect failure path so failure detection
+         * keeps running even if the failed reconnect never sent a PING. */
+        if (node->ping_sent == 0) node->ping_sent = now;
+        clusterNodeAdvanceOutboundReconnectBackoff(node, now);
         freeClusterLink(link);
         return;
     }
@@ -4684,6 +4780,7 @@ static int clusterNodeCronHandleReconnect(clusterNode *node, mstime_t handshake_
     }
 
     if (node->link == NULL) {
+        if (!clusterNodeCanRetryOutboundReconnect(node, now)) return 0;
         clusterLink *link = createClusterLink(node);
         link->conn = connCreate(server.el, connTypeOfCluster());
         connSetPrivateData(link->conn, link);
@@ -4698,6 +4795,7 @@ static int clusterNodeCronHandleReconnect(clusterNode *node, mstime_t handshake_
             serverLog(LL_DEBUG, "Unable to connect to "
                 "Cluster Node [%s]:%d -> %s", node->ip,
                 node->cport, server.neterr);
+            clusterNodeAdvanceOutboundReconnectBackoff(node, now);
 
             freeClusterLink(link);
             return 0;
